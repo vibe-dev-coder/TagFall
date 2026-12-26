@@ -93,7 +93,6 @@ input{width:100%;min-height:48px;margin:5px 0;background:#000a;border:1px solid 
   <button id="ult">NOVA</button>
 </div>
 
-<script src="peerjs.min.js"></script>
 <script>
 const $=id=>document.getElementById(id), cv=$('fx'), g=cv.getContext('2d'), bg=$('bg'), bx=bg.getContext('2d'), cam=$('cam');
 const COLORS=['#ff3b30','#ffd21f','#2fd158','#1e8bff','#ff2bd6'],HUES=[2,48,130,213,315],NAMES=['Red','Yellow','Green','Blue','Pink'];
@@ -116,36 +115,52 @@ async function netClaude(code,onPeers,onLost){
   r.onPeers(ch=>{const mine=ch.peers.find(p=>p.sameTab);if(mine)onPeers(mine.peer,ch.peers.filter(p=>!p.sameTab&&p.presence.s).map(p=>({id:p.peer,...p.presence.s})))},onLost);
   return{send:s=>r.presence({s}).catch(()=>{}),close:()=>r.leave().catch(()=>{})};
 }
-// standalone app: first player in a room hosts and relays (WebRTC)
-function netPeer(code,onPeers,onLost,host){
-  return new Promise((ok,bad)=>{
-    const prefix='tagfall-v1-'+code,peer=new Peer(host?prefix:undefined,window.PEER_CONFIG||{});
-    const all={},conns={};let mine=null,hc=null,done=false;
-    const emit=()=>onPeers(peer.id,Object.entries(all).filter(([id])=>id!==peer.id).map(([id,s])=>({id,...s})));
-    const relay=()=>{for(const c of Object.values(conns))c.open&&c.send(all)};
-    const api={send:s=>{mine=s;if(host){all[peer.id]=s;relay();emit()}else hc&&hc.open&&hc.send(s)},close:()=>{done=true;peer.destroy()}};
-    let up=false;
-    const fail=e=>{if(up)return;clearTimeout(timer);peer.destroy();bad(e)};
-    const timer=setTimeout(()=>fail({type:peer.open?'no-direct-link':'no-server'}),20000);
-    const ready=()=>{up=true;clearTimeout(timer);ok(api)};
-    peer.on('error',fail);
-    peer.on('disconnected',()=>setTimeout(()=>{if(!peer.destroyed&&peer.disconnected)peer.reconnect()},1000));
-    peer.on('open',()=>{
-      if(host){
-        peer.on('connection',c=>{
-          if(Object.keys(conns).length>=4){c.on('open',()=>c.close());return}
-          conns[c.peer]=c;
-          c.on('data',s=>{all[c.peer]=s;relay();emit()});
-          c.on('close',()=>{delete conns[c.peer];delete all[c.peer];relay();emit()});
-        });ready();
-      }else{
-        hc=peer.connect(prefix,{reliable:true,serialization:'json'});
-        hc.on('open',()=>{ready();if(mine)hc.send(mine)});
-        hc.on('data',a=>{for(const k in all)delete all[k];Object.assign(all,a);emit()});
-        hc.on('close',()=>{if(!done)onLost()});
-      }
-    });
-  });
+// standalone app: match state goes through Firebase Realtime Database (REST + streaming)
+const DB_URL=window.DB_URL||'https://tagfall-default-rtdb.asia-southeast1.firebasedatabase.app';
+async function netDb(code,onPeers,onLost,host){
+  const id='p'+Math.random().toString(36).slice(2,10),room=DB_URL+'/rooms/'+code+'/players';
+  const call=async(url,method='GET',body)=>{
+    const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),10000);let r;
+    try{r=await fetch(url,{method,body:body&&JSON.stringify(body),signal:ctl.signal})}catch(e){throw{type:'no-server'}}finally{clearTimeout(timer)}
+    if(!r.ok)throw{type:r.status===401||r.status===403?'db-denied':'db-error-'+r.status};
+    return r.json();
+  };
+  const mine=room+'/'+id+'.json';let state=null,sending=false,dirty=false,closed=false;
+  const body=()=>({t:{'.sv':'timestamp'},...(state?{s:state}:{})});
+  await call(mine,'PUT',body());
+  const first=await call(room+'.json')||{},now=first[id].t;
+  const others=Object.keys(first).filter(k=>k!==id&&now-first[k].t<15000);
+  if(!host&&!others.length||others.length>=5){await call(mine,'DELETE');throw{type:others.length?'room-full':'peer-unavailable'}}
+  for(const k in first)if(k!==id&&!others.includes(k))delete first[k];
+  let all=first,downSince=0;const seenAt={};for(const k in all)seenAt[k]=Date.now();
+  // one write at a time, so an older state can never overwrite a newer one
+  async function push(){
+    if(sending){dirty=true;return}
+    sending=true;
+    do{dirty=false;try{await call(mine,'PUT',body())}catch(e){}}while(dirty&&!closed);
+    sending=false;if(closed)call(mine,'DELETE').catch(()=>{});
+  }
+  const emit=()=>{if(!closed)onPeers(id,Object.entries(all).filter(([k,v])=>k!==id&&v&&v.s&&Date.now()-seenAt[k]<12000).map(([k,v])=>({id:k,...v.s})))};
+  const apply=(e,merge)=>{
+    const {path,data}=JSON.parse(e.data),keys=path.split('/').filter(Boolean);
+    const set=(ks,val)=>{
+      if(!ks.length){all=val||{};for(const k in all)seenAt[k]=Date.now();return}
+      let o=all;for(const k of ks.slice(0,-1))o=o[k]=o[k]||{};
+      const last=ks[ks.length-1];if(val===null)delete o[last];else o[last]=val;seenAt[ks[0]]=Date.now();
+    };
+    if(merge)for(const k in data)set([...keys,...k.split('/')],data[k]);else set(keys,data);
+    emit();
+  };
+  const stream=new EventSource(room+'.json');
+  stream.addEventListener('put',e=>apply(e,false));stream.addEventListener('patch',e=>apply(e,true));
+  stream.onopen=()=>downSince=0;stream.onerror=()=>downSince=downSince||Date.now();
+  const stop=()=>{closed=true;clearInterval(beat);stream.close();removeEventListener('pagehide',bye)};
+  const lost=()=>{stop();onLost()};
+  stream.addEventListener('cancel',lost);stream.addEventListener('auth_revoked',lost);
+  const beat=setInterval(()=>{if(downSince&&Date.now()-downSince>20000)return lost();push();emit()},2000);
+  const bye=()=>fetch(mine,{method:'DELETE',keepalive:true});addEventListener('pagehide',bye);
+  setTimeout(emit,0);
+  return{send:v=>{state=v;push()},close:()=>{stop();if(!sending)call(mine,'DELETE').catch(()=>{})}};
 }
 
 // ---- sound
@@ -267,14 +282,13 @@ async function connect(host){
     await prepare();
     if(!cam.srcObject){$('msg').textContent='Multiplayer needs the camera. Allow it and try again.';return}
     if(window.claude&&!roomApi){$('msg').textContent='No live connection in this preview view. Training still works.';return}
-    if(!window.claude&&!window.Peer){$('msg').textContent='Networking is missing from this build.';return}
     $('msg').textContent='Connecting…';
     mode='multi';round=0;dmg={};players=[];me=null;seen={};col=Math.random()*5|0;
-    const lost=()=>{home();$('msg').textContent='Connection lost. The room host may have left.'};
-    const open=()=>(roomApi?netClaude:netPeer)(code,(id,list)=>{me=id;players=list;sync()},lost,host);
-    try{net=await open()}catch(e){if(e.type==='peer-unavailable')throw e;$('msg').textContent='Retrying…';await new Promise(r=>setTimeout(r,1500));net=await open()}
+    const lost=()=>{home();$('msg').textContent='Connection lost. Check your internet and join again.'};
+    const open=()=>(roomApi?netClaude:netDb)(code,(id,list)=>{me=id;players=list;sync()},lost,host);
+    try{net=await open()}catch(e){if(e.type!=='no-server')throw e;$('msg').textContent='Retrying…';await new Promise(r=>setTimeout(r,1500));net=await open()}
     $('msg').textContent='';$('code').textContent=code;show('lobby');publish();lobby();
-  }catch(e){mode=null;$('msg').textContent=({'peer-unavailable':'No room with that code. Keep the host app open on screen.','no-server':'Cannot reach the matchmaking server.','no-direct-link':'Found the room, but the phones cannot link to each other. Try one phone\'s hotspot.'}[e.type]||'Could not connect.')+' ['+(e.type||e.name||'error')+']'}
+  }catch(e){mode=null;$('msg').textContent=({'peer-unavailable':'No room with that code.','room-full':'That room is full.','no-server':'Cannot reach the game server. Check your internet.','db-denied':'The server refused the request. Check the database rules.'}[e.type]||'Could not connect.')+' ['+(e.type||e.name||'error')+']'}
   finally{busy=false}
 }
 function publish(){if(net)net.send({round,col,name:myName(),hp:playing||mode!=='multi'?hp:(round?hp:100),dmg,by})}
