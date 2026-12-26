@@ -1,5 +1,5 @@
 """Run after `npx cap add android`: permissions, landscape, fullscreen, icons, version."""
-import glob, os, re, shutil
+import glob, os, re, shutil, urllib.request
 
 def edit(path, old, new):
     text = open(path).read()
@@ -46,4 +46,15 @@ for splash in glob.glob(f"{main}/res/drawable*/splash.png"):
 build = "android/app/build.gradle"
 number = os.environ.get("GITHUB_RUN_NUMBER", "1")
 edit(build, "versionCode 1", f"versionCode {number}")
+# person detection runtime and model, packed inside the app so it works without downloading later
+lib = "node_modules/@mediapipe/tasks-vision"
+os.makedirs("www/vision/wasm", exist_ok=True)
+shutil.copy(f"{lib}/vision_bundle.mjs", "www/vision/")
+for name in ("vision_wasm_internal.js", "vision_wasm_internal.wasm"):
+    shutil.copy(f"{lib}/wasm/{name}", "www/vision/wasm/")
+urllib.request.urlretrieve(
+    "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite",
+    "www/vision/person.tflite")
+if os.path.getsize("www/vision/person.tflite") < 1_000_000:
+    raise SystemExit("The person detection model did not download")
 print("Android project ready")
