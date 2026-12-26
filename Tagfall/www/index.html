@@ -124,9 +124,12 @@ function netPeer(code,onPeers,onLost,host){
     const emit=()=>onPeers(peer.id,Object.entries(all).filter(([id])=>id!==peer.id).map(([id,s])=>({id,...s})));
     const relay=()=>{for(const c of Object.values(conns))c.open&&c.send(all)};
     const api={send:s=>{mine=s;if(host){all[peer.id]=s;relay();emit()}else hc&&hc.open&&hc.send(s)},close:()=>{done=true;peer.destroy()}};
-    const timer=setTimeout(()=>{peer.destroy();bad(new Error('timeout'))},12000);
-    const ready=()=>{clearTimeout(timer);done=false;ok(api)};
-    peer.on('error',e=>{clearTimeout(timer);peer.destroy();bad(e)});
+    let up=false;
+    const fail=e=>{if(up)return;clearTimeout(timer);peer.destroy();bad(e)};
+    const timer=setTimeout(()=>fail({type:peer.open?'no-direct-link':'no-server'}),20000);
+    const ready=()=>{up=true;clearTimeout(timer);ok(api)};
+    peer.on('error',fail);
+    peer.on('disconnected',()=>setTimeout(()=>{if(!peer.destroyed&&peer.disconnected)peer.reconnect()},1000));
     peer.on('open',()=>{
       if(host){
         peer.on('connection',c=>{
@@ -136,7 +139,7 @@ function netPeer(code,onPeers,onLost,host){
           c.on('close',()=>{delete conns[c.peer];delete all[c.peer];relay();emit()});
         });ready();
       }else{
-        hc=peer.connect(prefix,{reliable:true});
+        hc=peer.connect(prefix,{reliable:true,serialization:'json'});
         hc.on('open',()=>{ready();if(mine)hc.send(mine)});
         hc.on('data',a=>{for(const k in all)delete all[k];Object.assign(all,a);emit()});
         hc.on('close',()=>{if(!done)onLost()});
@@ -268,9 +271,10 @@ async function connect(host){
     $('msg').textContent='Connecting…';
     mode='multi';round=0;dmg={};players=[];me=null;seen={};col=Math.random()*5|0;
     const lost=()=>{home();$('msg').textContent='Connection lost. The room host may have left.'};
-    net=await(roomApi?netClaude:netPeer)(code,(id,list)=>{me=id;players=list;sync()},lost,host);
+    const open=()=>(roomApi?netClaude:netPeer)(code,(id,list)=>{me=id;players=list;sync()},lost,host);
+    try{net=await open()}catch(e){if(e.type==='peer-unavailable')throw e;$('msg').textContent='Retrying…';await new Promise(r=>setTimeout(r,1500));net=await open()}
     $('msg').textContent='';$('code').textContent=code;show('lobby');publish();lobby();
-  }catch(e){mode=null;$('msg').textContent=e.type==='peer-unavailable'?'No room with that code.':'Could not connect. Check your internet and try again.'}
+  }catch(e){mode=null;$('msg').textContent=({'peer-unavailable':'No room with that code. Keep the host app open on screen.','no-server':'Cannot reach the matchmaking server.','no-direct-link':'Found the room, but the phones cannot link to each other. Try one phone\'s hotspot.'}[e.type]||'Could not connect.')+' ['+(e.type||e.name||'error')+']'}
   finally{busy=false}
 }
 function publish(){if(net)net.send({round,col,name:myName(),hp:playing||mode!=='multi'?hp:(round?hp:100),dmg,by})}
