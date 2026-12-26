@@ -202,14 +202,6 @@ function sample(){
   return sg.getImageData(0,0,16,16).data;
 }
 function hsv(r,gr,b){const mx=Math.max(r,gr,b),mn=Math.min(r,gr,b),d=mx-mn;let h=0;if(d){h=mx===r?((gr-b)/d)%6:mx===gr?(b-r)/d+2:(r-gr)/d+4;h=(h*60+360)%360}return[h,mx?d/mx:0,mx/255]}
-function seeTarget(){
-  const alive=players.filter(p=>p.round===round&&p.hp>0);
-  if(!alive.length)return null;const d=sample();if(!d)return null;
-  const n=alive.map(()=>0);
-  for(let i=0;i<d.length;i+=4){const [h,S,V]=hsv(d[i],d[i+1],d[i+2]);if(S<.5||V<.2)continue;
-    alive.forEach((p,k)=>{let dh=Math.abs(h-HUES[p.col|0]);if(dh>180)dh=360-dh;if(dh<15)n[k]++})}
-  const m=Math.max(...n);return m>100?alive[n.indexOf(m)]:null;
-}
 function drone(x,y,r,c,t){
   g.fillStyle='#20242c';g.fillRect(x-r*1.5,y-r*.12,r*3,r*.24);
   g.fillStyle='#fff6';for(const s of[-1,1]){g.beginPath();g.ellipse(x+s*r*1.45,y-r*.3,r*.6*Math.abs(Math.sin(t*25))+r*.15,r*.1,0,0,7);g.fill()}
@@ -259,6 +251,69 @@ function blaster(){
     g.strokeStyle='#ffe9a0';g.lineWidth=4;g.beginPath();g.moveTo(mx,my);g.lineTo(W/2,H/2);g.stroke()}
 }
 
+// ---- person detection (on the device): a colour only counts when it is worn by a detected person
+let detector=null,people=[],nextScan=0,scanMs=0;
+async function loadDetector(){
+  if(detector)return true;
+  try{
+    const base=new URL('vision/',location.href).href;
+    const {FilesetResolver,ObjectDetector}=await import(base+'vision_bundle.mjs');
+    detector=await ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(base+'wasm'),
+      {baseOptions:{modelAssetPath:base+'person.tflite'},runningMode:'VIDEO',categoryAllowlist:['person'],scoreThreshold:.3,maxResults:5});
+    return true;
+  }catch(e){console.error(e);return false}
+}
+// share of each player's hue on the shirt: two bands, so a close-up without head or legs still works
+function chest(box,alive){
+  const out=alive.map(()=>0);
+  for(const top of[.08,.26]){
+    const x=box.originX+box.width*.25,y=box.originY+box.height*top,w=box.width*.5,h=box.height*.3;
+    const x0=Math.max(0,x),y0=Math.max(0,y),cw=Math.min(cam.videoWidth,x+w)-x0,ch=Math.min(cam.videoHeight,y+h)-y0;
+    if(cw<4||ch<4)continue;
+    sg.drawImage(cam,x0,y0,cw,ch,0,0,16,16);const d=sg.getImageData(0,0,16,16).data,n=alive.map(()=>0);
+    for(let i=0;i<d.length;i+=4){const [hu,S,V]=hsv(d[i],d[i+1],d[i+2]);if(S<.45||V<.18)continue;
+      alive.forEach((p,k)=>{let dh=Math.abs(hu-HUES[p.col|0]);if(dh>180)dh=360-dh;if(dh<16)n[k]++})}
+    n.forEach((v,k)=>out[k]=Math.max(out[k],v/256));
+  }
+  return out;
+}
+function scan(t){
+  if(!detector||!cam.videoWidth||performance.now()<nextScan)return;
+  const began=performance.now();
+  const found=detector.detectForVideo(cam,t).detections.map(d=>d.boundingBox);
+  const alive=players.filter(p=>p.round===round&&p.hp>0),pairs=[];
+  found.forEach((box,i)=>chest(box,alive).forEach((v,k)=>{if(v>.07)pairs.push({v,i,k})}));
+  pairs.sort((a,b)=>b.v-a.v);
+  const usedBox=new Set(),usedPlayer=new Set(),next=[];
+  for(const q of pairs){if(usedBox.has(q.i)||usedPlayer.has(q.k))continue;usedBox.add(q.i);usedPlayer.add(q.k);next.push({id:alive[q.k].id,box:found[q.i],at:t})}
+  // keep a player for a moment if one frame misses them
+  people=next.concat(people.filter(o=>t-o.at<Math.max(350,scanMs*3)&&!next.some(n=>n.id===o.id)));
+  // slower phones scan less often, so the game itself stays smooth
+  scanMs=performance.now()-began;nextScan=performance.now()+Math.max(90,scanMs*1.5);
+}
+// video pixels to screen pixels (the video is drawn with object-fit: cover)
+function onScreen(b){const k=Math.max(W/cam.videoWidth,H/cam.videoHeight);return{x:b.originX*k+(W-cam.videoWidth*k)/2,y:b.originY*k+(H-cam.videoHeight*k)/2,w:b.width*k,h:b.height*k}}
+function seeTarget(){
+  let best=null,size=Infinity;
+  for(const o of people){
+    const p=players.find(q=>q.id===o.id&&q.round===round&&q.hp>0);if(!p)continue;
+    const r=onScreen(o.box);
+    if(W/2>r.x+r.w*.12&&W/2<r.x+r.w*.88&&H/2>r.y&&H/2<r.y+r.h&&r.w*r.h<size){best=p;size=r.w*r.h}
+  }
+  return best;
+}
+// a pin in the player's colour above their head
+function pins(){
+  for(const o of people){
+    const p=players.find(q=>q.id===o.id&&q.round===round&&q.hp>0);if(!p)continue;
+    const r=onScreen(o.box),c=COLORS[p.col|0],x=Math.max(50,Math.min(W-50,r.x+r.w/2)),y=Math.max(130,r.y-6);
+    g.save();g.shadowColor=c;g.shadowBlur=16;g.fillStyle=c;g.strokeStyle='#fff';g.lineWidth=2.5;
+    g.beginPath();g.moveTo(x,y);g.bezierCurveTo(x-8,y-14,x-17,y-18,x-17,y-30);g.arc(x,y-30,17,Math.PI,0);g.bezierCurveTo(x+17,y-18,x+8,y-14,x,y);g.fill();g.stroke();
+    g.shadowBlur=0;g.fillStyle='#fff';g.beginPath();g.arc(x,y-30,6,0,7);g.fill();
+    g.font='900 12px Orbitron,sans-serif';g.textAlign='center';g.shadowColor='#000';g.shadowBlur=6;g.fillText(String(p.name).slice(0,10),x,y-56);
+    g.fillStyle='#000a';g.fillRect(x-30,y-52,60,4);g.fillStyle=c;g.fillRect(x-30,y-52,60*Math.max(0,p.hp)/100,4);g.restore();
+  }
+}
 
 // ---- screens and flow
 const show=id=>{['menu','lobby','over','hud'].forEach(x=>$(x).classList.toggle('hide',x!==id))};
@@ -282,6 +337,8 @@ async function connect(host){
     await prepare();
     if(!cam.srcObject){$('msg').textContent='Multiplayer needs the camera. Allow it and try again.';return}
     if(window.claude&&!roomApi){$('msg').textContent='No live connection in this preview view. Training still works.';return}
+    $('msg').textContent='Loading player detection…';
+    if(!await loadDetector()){$('msg').textContent=window.claude?'Player detection only works in the installed app. Training still works here.':'Player detection could not load on this phone. [no-detector]';return}
     $('msg').textContent='Connecting…';
     mode='multi';round=0;dmg={};players=[];me=null;seen={};col=Math.random()*5|0;
     const lost=()=>{home();$('msg').textContent='Connection lost. Check your internet and join again.'};
@@ -300,7 +357,7 @@ function lobby(){
   $('go').textContent=!players.length?'Waiting for players':clash?'Colours must differ':'Start match';
 }
 function begin(){
-  hp=100;ammo=GUNS.map(x=>x.ammo);score=charge=shots=hits=tags=0;dmg={};by=null;seen={};timeLeft=mode==='solo'?60:180;count=3.2;bits=[];nums=[];refill=cool=0;firing=false;target=null;$('feed').textContent='';
+  hp=100;ammo=GUNS.map(x=>x.ammo);score=charge=shots=hits=tags=0;dmg={};by=null;seen={};people=[];timeLeft=mode==='solo'?60:180;count=3.2;bits=[];nums=[];refill=cool=0;firing=false;target=null;$('feed').textContent='';
   balloons=mode==='solo'?Array.from({length:6},spawn):[];
   playing=true;show('hud');publish();hud();
 }
@@ -421,10 +478,10 @@ function frame(t){
     for(const b of balloons){b.t+=dt;const q=project([b.p[0],b.p[1],b.p[2]+Math.sin(b.t*1.6)*.25],o);
       if(q.vis&&q.x>-40&&q.x<W+40&&q.y>-40&&q.y<H+40){any=true;drone(q.x,q.y,q.k*.3,b.gold?'#ffd21f':'#ff2bd6',b.t)}else near=near||q}
     if(!any&&near){const a=Math.atan2(-near.v,near.u);g.save();g.translate(cx+Math.cos(a)*W*.3,cy+Math.sin(a)*H*.26);g.rotate(a);g.fillStyle='#19f0ff';g.beginPath();g.moveTo(22,0);g.lineTo(-12,-15);g.lineTo(-4,0);g.lineTo(-12,15);g.fill();g.restore()}
-  }else target=seeTarget();
+  }else{scan(t);pins();target=seeTarget()}
   if(target){const c=COLORS[target.col|0],s=58;g.strokeStyle=c;g.lineWidth=4;g.beginPath();
     for(const [x,y] of[[-1,-1],[1,-1],[-1,1],[1,1]]){g.moveTo(cx+x*s,cy+y*(s-20));g.lineTo(cx+x*s,cy+y*s);g.lineTo(cx+x*(s-20),cy+y*s)}g.stroke();
-    g.fillStyle=c;g.font='900 13px Orbitron,sans-serif';g.textAlign='center';g.fillText(String(target.name).slice(0,10)+'  '+target.hp,cx,cy-s-10)}
+    g.shadowBlur=0}
   const gap=9+recoil*15;g.strokeStyle=target?'#ff3b30':GUNS[gun].glow;g.lineWidth=3;g.beginPath();
   for(const [x,y] of[[1,0],[-1,0],[0,1],[0,-1]]){g.moveTo(cx+x*gap,cy+y*gap);g.lineTo(cx+x*(gap+12),cy+y*(gap+12))}g.stroke();
   g.fillStyle='#fff';g.fillRect(cx-2,cy-2,4,4);
