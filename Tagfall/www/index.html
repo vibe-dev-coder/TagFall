@@ -38,7 +38,7 @@ input{width:100%;min-height:48px;margin:5px 0;background:#000a;border:1px solid 
 .row{display:flex;gap:8px;align-items:center}.row .btn{margin:0;width:auto;white-space:nowrap}
 .note{font-size:14px;opacity:.7;margin-top:8px}
 #code{font-size:clamp(30px,8vw,46px);color:var(--y);letter-spacing:10px;font-family:Orbitron;margin:4px 0}
-#picks{display:flex;gap:10px;justify-content:center;margin:12px 0}#picks button{width:46px;height:46px;border:3px solid transparent;transform:rotate(45deg) scale(.8)}#picks button.on{border-color:#fff;transform:rotate(45deg);box-shadow:0 0 18px #fff}
+#picks{display:grid;grid-template-columns:repeat(8,34px);gap:9px;justify-content:center;margin:10px 0}#picks button{width:34px;height:34px;border-radius:50%;border:2px solid #ffffff55;cursor:pointer}#picks button.on{border:4px solid #fff;box-shadow:0 0 14px #fff}
 #list{list-style:none}#list li{display:flex;justify-content:space-between;background:#0008;border-left:5px solid;padding:7px 12px;margin:4px 0;font-size:18px}
 #stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:16px 0}#stats div{background:#0008;padding:10px 4px;font-size:13px}#stats b{display:block;font:900 22px Orbitron;color:var(--c)}
 </style>
@@ -56,7 +56,7 @@ input{width:100%;min-height:48px;margin:5px 0;background:#000a;border:1px solid 
 
 <div class="screen hide" id="lobby"><div class="cols">
   <div class="box"><p class="tag">ROOM CODE</p><div id="code"></div><p class="note">Friends type this code and tap Join.</p>
-    <p class="note">Pick the colour of the shirt <b>you</b> are wearing.</p><div id="picks"></div></div>
+    <p class="note">Pick the colour of the shirt <b>you</b> are wearing.</p><div id="picks"></div><p class="tag" id="mycol"></p></div>
   <div class="box"><ul id="list"></ul><button class="btn a" id="go">Start</button><button class="btn" id="leave">Leave</button></div>
 </div></div>
 
@@ -95,7 +95,25 @@ input{width:100%;min-height:48px;margin:5px 0;background:#000a;border:1px solid 
 
 <script>
 const $=id=>document.getElementById(id), cv=$('fx'), g=cv.getContext('2d'), bg=$('bg'), bx=bg.getContext('2d'), cam=$('cam');
-const COLORS=['#ff3b30','#ffd21f','#2fd158','#1e8bff','#ff2bd6'],HUES=[2,48,130,213,315],NAMES=['Red','Yellow','Green','Blue','Pink'];
+const PALETTE=[['Red','#f4212e'],['Orange','#ff7a00'],['Yellow','#ffd60a'],['Lime','#a4e400'],['Green','#14a44d'],['Teal','#00897b'],['Sky','#38bdf8'],['Blue','#1d5cff'],['Navy','#18246b'],['Purple','#8b2bd9'],['Pink','#ff3d9a'],['Maroon','#7a1020'],['Brown','#7b4a22'],['White','#f4f4f4'],['Grey','#8a8f96'],['Black','#111111']];
+const NAMES=PALETTE.map(p=>p[0]),COLORS=PALETTE.map(p=>p[1]),NEUTRAL=13;
+// which palette colour a camera pixel looks like
+function classify(r,g,b){
+  const [h,s,v]=hsv(r,g,b);
+  if(v<.17)return 15;
+  if(s<.2)return v>.62?13:14;
+  if(s<.32)return -1;                       // washed out, too unsure to count
+  if(h<11||h>=344)return v<.42?11:0;
+  if(h<40)return v<.55?12:(s>.68?1:-1);     // pale orange is mostly skin
+  if(h<68)return v<.42?-1:2;
+  if(h<95)return 3;
+  if(h<158)return 4;
+  if(h<186)return 5;
+  if(h<207)return v<.5?5:6;
+  if(h<258)return v<.5?8:7;
+  if(h<305)return 9;
+  return v<.42?11:10;
+}
 const GUNS=[{n:'PULSE',ammo:14,dmg:11,rate:.2,reload:1.1,auto:1,glow:'#19f0ff',f:620},{n:'SCATTER',ammo:5,dmg:26,rate:.7,reload:1.5,wide:1,glow:'#ffd21f',f:180},{n:'RAIL',ammo:3,dmg:48,rate:1.2,reload:1.9,glow:'#ff2bd6',f:1100}];
 const D=Math.PI/180;
 let W,H,F,mode=null,playing=false,gun=0,ammo=[14,5,3],hp=100,col=0,score=0,charge=0,shots=0,hits=0,tags=0,timeLeft=60,count=0,firing=false,cool=0,recoil=0,refill=0,marker=0,flashT=0,beam=0,last=0;
@@ -130,7 +148,7 @@ async function netDb(code,onPeers,onLost,host){
   await call(mine,'PUT',body());
   const first=await call(room+'.json')||{},now=first[id].t;
   const others=Object.keys(first).filter(k=>k!==id&&now-first[k].t<15000);
-  if(!host&&!others.length||others.length>=5){await call(mine,'DELETE');throw{type:others.length?'room-full':'peer-unavailable'}}
+  if(!host&&!others.length||others.length>=15){await call(mine,'DELETE');throw{type:others.length?'room-full':'peer-unavailable'}}
   for(const k in first)if(k!==id&&!others.includes(k))delete first[k];
   let all=first,downSince=0;const seenAt={};for(const k in all)seenAt[k]=Date.now();
   // one write at a time, so an older state can never overwrite a newer one
@@ -259,21 +277,20 @@ async function loadDetector(){
     const base=new URL('vision/',location.href).href;
     const {FilesetResolver,ObjectDetector}=await import(base+'vision_bundle.mjs');
     detector=await ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(base+'wasm'),
-      {baseOptions:{modelAssetPath:base+'person.tflite'},runningMode:'VIDEO',categoryAllowlist:['person'],scoreThreshold:.3,maxResults:5});
+      {baseOptions:{modelAssetPath:base+'person.tflite'},runningMode:'VIDEO',categoryAllowlist:['person'],scoreThreshold:.3,maxResults:10});
     return true;
   }catch(e){console.error(e);return false}
 }
-// share of each player's hue on the shirt: two bands, so a close-up without head or legs still works
+// share of each player's colour on the shirt: two bands, so a close-up without head or legs still works
 function chest(box,alive){
   const out=alive.map(()=>0);
   for(const top of[.08,.26]){
     const x=box.originX+box.width*.25,y=box.originY+box.height*top,w=box.width*.5,h=box.height*.3;
     const x0=Math.max(0,x),y0=Math.max(0,y),cw=Math.min(cam.videoWidth,x+w)-x0,ch=Math.min(cam.videoHeight,y+h)-y0;
     if(cw<4||ch<4)continue;
-    sg.drawImage(cam,x0,y0,cw,ch,0,0,16,16);const d=sg.getImageData(0,0,16,16).data,n=alive.map(()=>0);
-    for(let i=0;i<d.length;i+=4){const [hu,S,V]=hsv(d[i],d[i+1],d[i+2]);if(S<.45||V<.18)continue;
-      alive.forEach((p,k)=>{let dh=Math.abs(hu-HUES[p.col|0]);if(dh>180)dh=360-dh;if(dh<16)n[k]++})}
-    n.forEach((v,k)=>out[k]=Math.max(out[k],v/256));
+    sg.drawImage(cam,x0,y0,cw,ch,0,0,16,16);const d=sg.getImageData(0,0,16,16).data,n=new Array(PALETTE.length).fill(0);
+    for(let i=0;i<d.length;i+=4){const k=classify(d[i],d[i+1],d[i+2]);if(k>=0)n[k]++}
+    alive.forEach((p,k)=>out[k]=Math.max(out[k],n[p.col|0]/256));
   }
   return out;
 }
@@ -282,7 +299,7 @@ function scan(t){
   const began=performance.now();
   const found=detector.detectForVideo(cam,t).detections.map(d=>d.boundingBox);
   const alive=players.filter(p=>p.round===round&&p.hp>0),pairs=[];
-  found.forEach((box,i)=>chest(box,alive).forEach((v,k)=>{if(v>.07)pairs.push({v,i,k})}));
+  found.forEach((box,i)=>chest(box,alive).forEach((v,k)=>{if(v>((alive[k].col|0)>=NEUTRAL?.35:.07))pairs.push({v,i,k})}));
   pairs.sort((a,b)=>b.v-a.v);
   const usedBox=new Set(),usedPlayer=new Set(),next=[];
   for(const q of pairs){if(usedBox.has(q.i)||usedPlayer.has(q.k))continue;usedBox.add(q.i);usedPlayer.add(q.k);next.push({id:alive[q.k].id,box:found[q.i],at:t})}
@@ -340,7 +357,7 @@ async function connect(host){
     $('msg').textContent='Loading player detection…';
     if(!await loadDetector()){$('msg').textContent=window.claude?'Player detection only works in the installed app. Training still works here.':'Player detection could not load on this phone. [no-detector]';return}
     $('msg').textContent='Connecting…';
-    mode='multi';round=0;dmg={};players=[];me=null;seen={};col=Math.random()*5|0;
+    mode='multi';round=0;dmg={};players=[];me=null;seen={};col=0;picked=false;
     const lost=()=>{home();$('msg').textContent='Connection lost. Check your internet and join again.'};
     const open=()=>(roomApi?netClaude:netDb)(code,(id,list)=>{me=id;players=list;sync()},lost,host);
     try{net=await open()}catch(e){if(e.type!=='no-server')throw e;$('msg').textContent='Retrying…';await new Promise(r=>setTimeout(r,1500));net=await open()}
@@ -348,9 +365,14 @@ async function connect(host){
   }catch(e){mode=null;$('msg').textContent=({'peer-unavailable':'No room with that code.','room-full':'That room is full.','no-server':'Cannot reach the game server. Check your internet.','db-denied':'The server refused the request. Check the database rules.'}[e.type]||'Could not connect.')+' ['+(e.type||e.name||'error')+']'}
   finally{busy=false}
 }
-function publish(){if(net)net.send({round,col,name:myName(),hp:playing||mode!=='multi'?hp:(round?hp:100),dmg,by})}
+function publish(){if(net)net.send({round,col,picked,name:myName(),hp:playing||mode!=='multi'?hp:(round?hp:100),dmg,by})}
+let picked=false;
 function lobby(){
-  [...$('picks').children].forEach((b,i)=>b.classList.toggle('on',i===col));
+  const taken=new Set(players.map(p=>p.col|0));
+  // until you choose, move to a colour nobody else has
+  if(!picked&&players.some(p=>(p.col|0)===col&&(p.picked||p.id<me))){col=COLORS.findIndex((c,i)=>!taken.has(i));publish()}
+  [...$('picks').children].forEach((b,i)=>{b.classList.toggle('on',i===col);b.style.opacity=i!==col&&taken.has(i)?.2:1});
+  $('mycol').textContent=NAMES[col];
   $('list').replaceChildren(...[{col,name:myName()+' (YOU)'},...players].map(p=>{const li=document.createElement('li'),a=document.createElement('span'),b=document.createElement('span'),c=p.col|0;li.style.borderColor=COLORS[c];a.textContent=String(p.name).slice(0,16);b.textContent=NAMES[c];li.append(a,b);return li}));
   const clash=new Set([col,...players.map(p=>p.col|0)]).size<=players.length;
   $('go').disabled=!players.length||clash;
@@ -438,7 +460,7 @@ $('solo').onclick=async()=>{await prepare();mode='solo';begin()};
 $('again').onclick=()=>{if(mode==='multi')round++;begin()};
 $('home').onclick=$('quit').onclick=$('leave').onclick=home;
 $('go').onclick=()=>{round++;begin()};
-COLORS.forEach((c,i)=>{const b=document.createElement('button');b.style.background=c;b.setAttribute('aria-label',NAMES[i]);b.onclick=()=>{col=i;publish();lobby()};$('picks').append(b)});
+COLORS.forEach((c,i)=>{const b=document.createElement('button');b.style.background=c;b.setAttribute('aria-label',NAMES[i]);b.onclick=()=>{col=i;picked=true;publish();lobby()};$('picks').append(b)});
 $('reload').onclick=reload;$('ult').onclick=nova;
 $('weapon').onclick=()=>{if(!playing)return;gun=(gun+1)%3;refill=0;cool=.3;hud()};
 $('fire').addEventListener('pointerdown',e=>{e.preventDefault();firing=true;shoot()});
